@@ -2549,6 +2549,28 @@ static void testNavtex() {
         bool has = false; for (const NavtexMessage& q : f.items()) if (q.number == 50 && q.kept) has = true;
         CHECK(f.items().size() == NavtexLog::kMax && has);                                      // el conservado no sale al llenarse
     }
+    {   // las identidades viven 72 h aunque el cuerpo salga de la lista, y también se guardan
+        NavtexLog full, restored;
+        NavtexMessage z; z.station = 'G'; z.subject = 'A'; z.khz = 518; z.errorPct = 0; z.text = "TEXT";
+        z.number = 1; full.add(z, t12);
+        for (int i = 2; i <= 61; i++) { z.number = i; full.add(z, t12 + i); }
+        CHECK(full.items().size() == NavtexLog::kMax);
+        CHECK(restored.load(full.save(), t12 + 100) == NavtexLog::kMax);
+        z.number = 1;
+        CHECK(restored.add(z, t12 + 200) == NavtexVerdict::Repeat);
+    }
+    {   // fecha de recepción del NRX o del reloj al sincronizarlo: ambas fijan el plazo de 72 h
+        NavtexLog dated;
+        NavtexMessage z; z.station = 'G'; z.subject = 'A'; z.number = 31; z.khz = 518; z.text = "TEXT";
+        z.utc = t12;
+        CHECK(dated.add(z, 0) == NavtexVerdict::New && dated.items()[0].heard == t12);
+        z.utc = 0; z.number = 32;
+        CHECK(dated.add(z, 0) == NavtexVerdict::New && dated.items()[0].heard == 0);
+        dated.resolveHeard(t12 + 100);
+        CHECK(dated.items()[0].heard == t12 + 100);
+        CHECK(dated.add(z, t12 + 100 + 71 * 3600) == NavtexVerdict::Repeat);
+        CHECK(dated.add(z, t12 + 100 + 72 * 3600) == NavtexVerdict::New);
+    }
     {   // guardar y leer la lista (tarjeta)
         NavtexLog a1, b1;
         NavtexMessage z; z.station = 'G'; z.subject = 'A'; z.number = 5; z.khz = 518; z.utc = t12; z.errorPct = 1.5;
@@ -2564,6 +2586,15 @@ static void testNavtex() {
         NavtexLog c1;
         CHECK(c1.load("G;GA07;490.0;5\n" + txt, t12) == 3);                                     // una linea de borrado de una version anterior
         CHECK(c1.load("basura\nM;GA05\nM;??;1;2;3;4;5;6;7;x\n", t12) == 0 && c1.items().empty());
+    }
+    {   // la precision guardada conserva la clasificación del umbral del 4 %
+        NavtexLog a1, b1;
+        NavtexMessage z; z.station = 'G'; z.subject = 'A'; z.number = 41; z.khz = 518; z.text.assign(101, 'X');
+        z.errorPct = 100.0 * 4 / 101;
+        CHECK(z.satisfactory() && a1.add(z, t12) == NavtexVerdict::New);
+        CHECK(b1.load(a1.save(), t12 + 1) == 1 && b1.items()[0].satisfactory());
+        CHECK(std::fabs(b1.items()[0].errorPct - z.errorPct) < 1e-8);
+        CHECK(b1.add(z, t12 + 2) == NavtexVerdict::Repeat);
     }
     // alarma 003 de IEC 61097-6
     bool act = false, ack = true;

@@ -5,6 +5,7 @@
  */
 #include "navtex.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -91,20 +92,30 @@ int navtexInOwnSlot(char b1, int64_t utc) {
 // ---- reglas del receptor
 
 namespace {
-int quality(const NavtexMessage& m) { return m.satisfactory() ? 2 : m.complete ? 1 : 0; }   // 2 bien recibido, 1 entero con demasiados errores, 0 cortado
-double errOf(const NavtexMessage& m) { return m.errorPct < 0 ? 0 : m.errorPct; }
+int quality(bool complete, double errorPct, size_t textSize) {
+    if (!complete) return 0;
+    if (textSize == 0) return 1;
+    return errorPct < 0 || errorPct < 4.0 ? 2 : 1;
+}
+int quality(const NavtexMessage& m) { return quality(m.complete, m.errorPct, m.text.size()); }
+double errOf(double errorPct) { return errorPct < 0 ? 0 : errorPct; }
+double errOf(const NavtexMessage& m) { return errOf(m.errorPct); }
+bool betterCopy(const NavtexMessage& fresh, bool complete, double errorPct, size_t textSize) {
+    const int qn = quality(fresh), qo = quality(complete, errorPct, textSize);
+    if (qn != qo) return qn > qo;
+    if (qn == 0) return fresh.text.size() * (100.0 - errOf(fresh)) > textSize * (100.0 - errOf(errorPct));
+    return errOf(fresh) < errOf(errorPct);
+}
 }  // namespace
 
 bool navtexBetterCopy(const NavtexMessage& fresh, const NavtexMessage& old) {
-    int qn = quality(fresh), qo = quality(old);
-    if (qn != qo) return qn > qo;
-    if (qn == 0) return fresh.text.size() * (100.0 - errOf(fresh)) > old.text.size() * (100.0 - errOf(old));   // cortados: el que trae mas texto bueno
-    return errOf(fresh) < errOf(old);
+    return betterCopy(fresh, old.complete, old.errorPct, old.text.size());
 }
 
 NavtexVerdict navtexVerdict(const NavtexMessage& fresh, const NavtexMessage* old, int64_t now) {
     if (!old) return NavtexVerdict::New;
-    if (now > 0 && old->heard > 0 && now - old->heard >= kNavtexIdentitySec) return NavtexVerdict::New;   // el numero se ha vuelto a usar
+    const int64_t oldHeard = old->heard > 0 ? old->heard : old->utc;
+    if (now > 0 && oldHeard > 0 && now >= oldHeard && now - oldHeard >= kNavtexIdentitySec) return NavtexVerdict::New;   // el numero se ha vuelto a usar
     if (fresh.alwaysShown()) return NavtexVerdict::Better;
     if (old->satisfactory()) return NavtexVerdict::Repeat;
     return navtexBetterCopy(fresh, *old) ? NavtexVerdict::Better : NavtexVerdict::Repeat;
@@ -273,16 +284,59 @@ bool sameId(const NavtexMessage& a, const NavtexMessage& b) { return a.station =
 
 NavtexVerdict NavtexLog::add(const NavtexMessage& in, int64_t now) {
     NavtexMessage m = in;
-    if (m.heard == 0) m.heard = now;
+    if (now > 0) resolveHeard(now);
+    if (m.heard == 0) m.heard = now > 0 ? now : m.utc;
+    const int64_t clock = now > 0 ? now : m.heard;
+    if (clock > 0) {
+        identities_.erase(std::remove_if(identities_.begin(), identities_.end(), [clock](const Identity& x) {
+            return x.heard > 0 && clock >= x.heard && clock - x.heard >= kNavtexIdentitySec;
+        }), identities_.end());
+    }
+
+    size_t identityAt = identities_.size();
+    for (size_t i = 0; i < identities_.size(); i++) if (identities_[i].code == m.id() && identities_[i].khz == m.khz) { identityAt = i; break; }
     size_t at = items_.size();
     for (size_t i = 0; i < items_.size(); i++) if (sameId(items_[i], m)) { at = i; break; }
-    const NavtexVerdict v = navtexVerdict(m, at < items_.size() ? &items_[at] : nullptr, now);
+    NavtexVerdict v;
+    if (identityAt < identities_.size()) {
+        const Identity& old = identities_[identityAt];
+        const int64_t oldHeard = old.heard > 0 ? old.heard : old.utc;
+        if (clock > 0 && oldHeard > 0 && clock >= oldHeard && clock - oldHeard >= kNavtexIdentitySec) {
+            v = NavtexVerdict::New;
+            identities_.erase(identities_.begin() + (long)identityAt);
+            identityAt = identities_.size();
+        } else if (m.alwaysShown()) v = NavtexVerdict::Better;
+        else if (quality(old.complete, old.errorPct, old.textSize) == 2) v = NavtexVerdict::Repeat;
+        else v = betterCopy(m, old.complete, old.errorPct, old.textSize) ? NavtexVerdict::Better : NavtexVerdict::Repeat;
+    } else {
+        v = navtexVerdict(m, at < items_.size() ? &items_[at] : nullptr, clock);
+    }
     seq_++;
-    if (v == NavtexVerdict::Repeat) { items_[at].repeats++; return v; }
+    if (v == NavtexVerdict::Repeat) {
+        if (identityAt < identities_.size()) {
+            if (identities_[identityAt].heard == 0) identities_[identityAt].heard = m.heard;
+        } else {
+            Identity x;
+            x.code = m.id(); x.khz = m.khz; x.heard = m.heard; x.utc = m.utc; x.complete = m.complete;
+            x.errorPct = m.errorPct; x.textSize = m.text.size();
+            identities_.push_back(x);
+        }
+        if (at < items_.size()) items_[at].repeats++;
+        return v;
+    }
     if (at < items_.size()) {
         if (v == NavtexVerdict::Better) { m.kept = items_[at].kept; if (!m.alwaysShown()) m.heard = items_[at].heard; m.repeats = items_[at].repeats; }
         if (v == NavtexVerdict::Better || !items_[at].kept) items_.erase(items_.begin() + (long)at);   // un conservado no lo pisa el numero reutilizado
     }
+    if (v == NavtexVerdict::Better && identityAt < identities_.size()) {
+        Identity& old = identities_[identityAt];
+        m.heard = old.heard > 0 ? old.heard : old.utc > 0 ? old.utc : m.heard;
+    }
+    if (identityAt < identities_.size()) identities_.erase(identities_.begin() + (long)identityAt);
+    Identity fresh;
+    fresh.code = m.id(); fresh.khz = m.khz; fresh.heard = m.heard; fresh.utc = m.utc;
+    fresh.complete = m.complete; fresh.errorPct = m.errorPct; fresh.textSize = m.text.size();
+    identities_.push_back(fresh);
     items_.insert(items_.begin(), m);
     while (items_.size() > kMax) {                                    // sale el mas antiguo sin conservar
         size_t k = items_.size();
@@ -291,6 +345,25 @@ NavtexVerdict NavtexLog::add(const NavtexMessage& in, int64_t now) {
     }
     fresh_++;
     return v;
+}
+
+void NavtexLog::resolveHeard(int64_t now) {
+    if (now <= 0) return;
+    bool changed = false;
+    for (NavtexMessage& m : items_) if (m.heard == 0) {
+        m.heard = m.utc > 0 ? m.utc : now;
+        changed = true;
+    }
+    for (Identity& x : identities_) if (x.heard == 0) {
+        x.heard = x.utc > 0 ? x.utc : now;
+        changed = true;
+    }
+    if (changed) {
+        identities_.erase(std::remove_if(identities_.begin(), identities_.end(), [now](const Identity& x) {
+            return x.heard > 0 && now >= x.heard && now - x.heard >= kNavtexIdentitySec;
+        }), identities_.end());
+        seq_++;
+    }
 }
 
 size_t NavtexLog::keptCount() const {
@@ -311,11 +384,16 @@ std::string NavtexLog::save() const {
     std::string o = "# NAVTEX 1\n";
     char b[160];
     for (const NavtexMessage& m : items_) {
-        snprintf(b, sizeof b, "M;%s;%.1f;%lld;%lld;%d;%.1f;%d;%d;", m.id().c_str(), m.khz, (long long)m.utc, (long long)m.heard, m.complete ? 1 : 0,
+        snprintf(b, sizeof b, "M;%s;%.1f;%lld;%lld;%d;%.9g;%d;%d;", m.id().c_str(), m.khz, (long long)m.utc, (long long)m.heard, m.complete ? 1 : 0,
                  m.errorPct, m.repeats, m.kept ? 1 : 0);
         o += b;
         for (char c : m.text) { if (c == '\n') o += "\\n"; else if (c == '\\') o += "\\\\"; else if (c != '\r') o += c; }
         o += '\n';
+    }
+    for (const Identity& x : identities_) {
+        snprintf(b, sizeof b, "I;%s;%.1f;%lld;%lld;%d;%.9g;%u\n", x.code.c_str(), x.khz, (long long)x.heard, (long long)x.utc,
+                 x.complete ? 1 : 0, x.errorPct, (unsigned)x.textSize);
+        o += b;
     }
     o += "# END\n";                                                  // lo que quede detras (un fichero anterior mas largo) no se lee
     return o;
@@ -323,7 +401,8 @@ std::string NavtexLog::save() const {
 
 int NavtexLog::load(const std::string& text, int64_t now) {
     items_.clear();
-    (void)now;
+    identities_.clear();
+    std::vector<NavtexMessage> loaded;
     size_t p = 0;
     while (p < text.size()) {
         size_t e = text.find('\n', p);
@@ -332,7 +411,25 @@ int NavtexLog::load(const std::string& text, int64_t now) {
         p = e + 1;
         if (!l.empty() && l.back() == '\r') l.pop_back();
         if (l.compare(0, 5, "# END") == 0) break;
-        if (l.size() < 4 || l[1] != ';' || l[0] != 'M') continue;        // (las lineas "G" de una version anterior se ignoran)
+        if (l.size() < 4 || l[1] != ';') continue;
+        if (l[0] == 'I') {
+            std::vector<std::string> f;
+            size_t q = 2;
+            while (q <= l.size()) {
+                size_t r = l.find(';', q);
+                if (r == std::string::npos) r = l.size();
+                f.push_back(l.substr(q, r - q));
+                if (r == l.size()) break;
+                q = r + 1;
+            }
+            if (f.size() != 7 || !isCode(f[0])) continue;
+            Identity x;
+            x.code = f[0]; x.khz = atof(f[1].c_str()); x.heard = atoll(f[2].c_str()); x.utc = atoll(f[3].c_str());
+            x.complete = f[4] == "1"; x.errorPct = atof(f[5].c_str()); x.textSize = (size_t)strtoul(f[6].c_str(), nullptr, 10);
+            identities_.push_back(x);
+            continue;
+        }
+        if (l[0] != 'M') continue;                                       // (las lineas "G" de una version anterior se ignoran)
         std::vector<std::string> f;
         size_t q = 2;
         const size_t want = 8;                                        // campos antes del ultimo (el texto puede llevar ';')
@@ -349,6 +446,7 @@ int NavtexLog::load(const std::string& text, int64_t now) {
         m.station = f[0][0]; m.subject = f[0][1]; m.number = atoi(f[0].c_str() + 2);
         m.khz = atof(f[1].c_str());
         m.utc = atoll(f[2].c_str()); m.heard = atoll(f[3].c_str());
+        if (m.heard == 0) m.heard = m.utc > 0 ? m.utc : now;
         m.complete = f[4] == "1";
         m.errorPct = atof(f[5].c_str());
         m.repeats = atoi(f[6].c_str());
@@ -359,6 +457,23 @@ int NavtexLog::load(const std::string& text, int64_t now) {
         }
         navWarningPositions(m.text, m.positions);
         items_.push_back(m);
+        loaded.push_back(m);
+    }
+    for (const NavtexMessage& m : loaded) {
+        bool found = false;
+        for (const Identity& x : identities_) if (x.code == m.id() && x.khz == m.khz) { found = true; break; }
+        if (!found) {
+            Identity x;
+            x.code = m.id(); x.khz = m.khz; x.heard = m.heard; x.utc = m.utc; x.complete = m.complete;
+            x.errorPct = m.errorPct; x.textSize = m.text.size();
+            identities_.push_back(x);
+        }
+    }
+    if (now > 0) {
+        resolveHeard(now);
+        identities_.erase(std::remove_if(identities_.begin(), identities_.end(), [now](const Identity& x) {
+            return x.heard > 0 && now >= x.heard && now - x.heard >= kNavtexIdentitySec;
+        }), identities_.end());
     }
     seq_++;
     return (int)items_.size();

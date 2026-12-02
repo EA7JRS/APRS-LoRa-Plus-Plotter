@@ -105,12 +105,23 @@ public:
     uint32_t fresh() const { return fresh_; }       // cambia solo con un mensaje nuevo o una copia mejor (lo que hay que mostrar)
     bool keep(size_t i, bool on);                   // false si ya hay kMaxKept conservados
     size_t keptCount() const;
+    void resolveHeard(int64_t nowUnix);              // completa las recepciones sin fecha al sincronizar el reloj
     // Para guardar la lista en la tarjeta: una linea por mensaje ("M;B1B2B3B4;kHz;utc;oido;entero;error;repetido;conservado;texto",
     // con \n y \\ escapados en el texto)
     std::string save() const;
     int load(const std::string& text, int64_t nowUnix = 0);   // sustituye la lista; devuelve los mensajes leidos
 private:
+    struct Identity {
+        std::string code;
+        double khz = 0;
+        int64_t heard = 0;
+        int64_t utc = 0;
+        bool complete = true;
+        double errorPct = -1;
+        size_t textSize = 0;
+    };
     std::vector<NavtexMessage> items_;
+    std::vector<Identity> identities_;
     uint32_t seq_ = 0, fresh_ = 0;
 };
 

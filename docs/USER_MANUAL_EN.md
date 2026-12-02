@@ -1,6 +1,6 @@
 # APRS LoRa+ Plotter — User manual
 
-Version 5.4.7 · Waveshare ESP32-S3-Touch-LCD-7B (7", 1024 × 600)
+Version 5.5.1 · Waveshare ESP32-S3-Touch-LCD-7B (7", 1024 × 600)
 
 **This is an aid to navigation. It does not replace official charts or a proper lookout.**
 
@@ -335,7 +335,7 @@ the observation is from.
 On-board calculations: the temperature tile gives the **feels-like temperature** (wind chill with the true wind when
 cold, heat index when hot and humid) when it differs from the air by half a degree, and the humidity tile the **dew
 point** (Magnus formula). Above the note, the **sun** (rise and set to within a second, civil and nautical twilight) and the **moon** (phase, lit
-fraction, rise and set) for the day at the boat's position, in UTC.
+fraction, rise and set) for the day at the boat's position, in UTC. Phase and lit fraction are the true ones for that moment, and *marea NN %* is the **equilibrium tide**: the pull of Moon and Sun together against that of a mean spring tide (100); it rises at new and full moon and with the Moon at perigee, and falls at the quarters. A guide to the day's coefficient: not the height or time of the tide at any port.
 
 
 ### NAVTEX

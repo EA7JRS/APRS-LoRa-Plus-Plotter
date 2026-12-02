@@ -2563,7 +2563,7 @@ static void testNavtex() {
         NavtexLog dated;
         NavtexMessage z; z.station = 'G'; z.subject = 'A'; z.number = 31; z.khz = 518; z.text = "TEXT";
         z.utc = t12;
-        CHECK(dated.add(z, 0) == NavtexVerdict::New && dated.items()[0].heard == t12);
+        CHECK(dated.add(z, t12 + 40) == NavtexVerdict::New && dated.items()[0].heard == t12);
         z.utc = 0; z.number = 32;
         CHECK(dated.add(z, 0) == NavtexVerdict::New && dated.items()[0].heard == 0);
         dated.resolveHeard(t12 + 100);
@@ -2582,7 +2582,7 @@ static void testNavtex() {
         const std::string txt = a1.save();
         CHECK(b1.load(txt + "M;GA09;518.0;1;1;1;0.0;0;0;RESTO DE UN FICHERO ANTERIOR\n", t12 + 50) == 3 && b1.save() == txt);
         CHECK(b1.items()[2].kept && b1.items()[2].text == "WRECK; IN 36-07.5N 005-21.2W\nBACK\\SLASH" && b1.items()[2].positions.size() == 1);
-        CHECK(b1.items()[1].khz == 4209.5 && !b1.items()[1].complete && b1.items()[1].errorPct < 0 && b1.items()[2].heard == t12 + 10);
+        CHECK(b1.items()[1].khz == 4209.5 && !b1.items()[1].complete && b1.items()[1].errorPct < 0 && b1.items()[2].heard == t12);
         NavtexLog c1;
         CHECK(c1.load("G;GA07;490.0;5\n" + txt, t12) == 3);                                     // una linea de borrado de una version anterior
         CHECK(c1.load("basura\nM;GA05\nM;??;1;2;3;4;5;6;7;x\n", t12) == 0 && c1.items().empty());

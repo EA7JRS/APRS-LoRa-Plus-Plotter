@@ -285,7 +285,7 @@ bool sameId(const NavtexMessage& a, const NavtexMessage& b) { return a.station =
 NavtexVerdict NavtexLog::add(const NavtexMessage& in, int64_t now) {
     NavtexMessage m = in;
     if (now > 0) resolveHeard(now);
-    if (m.heard == 0) m.heard = now > 0 ? now : m.utc;
+    if (m.heard == 0) m.heard = m.utc > 0 ? m.utc : now;
     const int64_t clock = now > 0 ? now : m.heard;
     if (clock > 0) {
         identities_.erase(std::remove_if(identities_.begin(), identities_.end(), [clock](const Identity& x) {

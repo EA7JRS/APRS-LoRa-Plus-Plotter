@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <algorithm>
 #include <vector>
@@ -704,6 +705,7 @@ static void openModal(ModalMode mode, uint32_t mmsi) {
     modalMode = mode;
     modalMmsi = mmsi;
     lv_obj_set_hidden(modalBack, false);
+    lv_obj_move_foreground(modalBack);
 }
 
 // Hombre al agua: distancia y demora al punto donde se pulso MOB, y el tiempo transcurrido
@@ -961,9 +963,39 @@ static lv_obj_t* nvScr = nullptr;
 static lv_obj_t* nvBox = nullptr;
 static lv_obj_t* nvNote = nullptr;
 
-static std::string nvKey(const plotter::NavtexMessage& m) { return m.id() + "@" + std::to_string((int)m.khz); }
+static std::string nvBaseKey(const plotter::NavtexMessage& m) { return m.id() + "@" + std::to_string((int)m.khz); }
+static std::string nvKey(const plotter::NavtexMessage& m) { return nvBaseKey(m) + "#" + std::to_string(m.heard); }
+static void nvMarkShown(const plotter::NavtexMessage& m) {
+    const std::string key = nvKey(m);
+    for (const std::string& x : nvShown) if (x == key) return;
+    if (nvShown.size() >= 40) nvShown.erase(nvShown.begin());
+    nvShown.push_back(key);
+}
+static bool nvWasShown(const plotter::NavtexMessage& m) {
+    const std::string key = nvKey(m), prefix = nvBaseKey(m) + "#";
+    for (size_t i = 0; i < nvShown.size();) {
+        std::string& x = nvShown[i];
+        if (x == key) return true;
+        if (x.compare(0, prefix.size(), prefix) == 0) {
+            const int64_t previous = atoll(x.c_str() + prefix.size());
+            if (previous == 0 && m.heard > 0) { x = key; return true; }
+            if (previous > 0 && m.heard >= previous && m.heard - previous >= plotter::kNavtexIdentitySec) {
+                nvShown.erase(nvShown.begin() + (long)i);
+                continue;
+            }
+        }
+        i++;
+    }
+    return false;
+}
 static const plotter::NavtexMessage* nvFind(const std::string& k) {
-    for (const plotter::NavtexMessage& m : links::navtex().items()) if (nvKey(m) == k) return &m;
+    const size_t marker = k.rfind('#');
+    const bool unresolved = marker != std::string::npos && atoll(k.c_str() + marker + 1) == 0;
+    const std::string base = unresolved ? k.substr(0, marker) : std::string();
+    for (const plotter::NavtexMessage& m : links::navtex().items()) {
+        if (nvKey(m) == k) return &m;
+        if (unresolved && m.heard > 0 && nvBaseKey(m) == base) return &m;
+    }
     return nullptr;
 }
 static void nvFreq(char* o, size_t n, double khz) {
@@ -973,12 +1005,13 @@ static void nvFreq(char* o, size_t n, double khz) {
 }
 
 static uint32_t nvModalMs = 0;
+static uint32_t nvModalAlarmRevision = 0;
 static void updateNavtexModal() {
     const plotter::NavtexMessage* m = nvFind(nvModalKey);
     if (!m) { closeModal(); return; }
     const links::NavtexAlarm al = links::navtexAlarm();   // reconocida en el receptor o en otro equipo: aqui tambien
-    if (al.seen && !al.active && al.ageMs < 5000u && millis() - nvModalMs > 35000u) {
-        nvShown.push_back(nvModalKey);
+    if (al.seen && !al.active && al.revision != nvModalAlarmRevision && millis() - nvModalMs > 35000u) {
+        nvMarkShown(*m);
         nvModalKey.clear();
         closeModal();
         return;
@@ -998,8 +1031,8 @@ static void updateNavtexModal() {
 
 static void closeNavtexModal() {
     links::navtexAck();                                  // reconoce la alarma tambien en el receptor ($IIACK,003), si hay por donde
-    nvShown.push_back(nvModalKey);
-    if (nvShown.size() > 40) nvShown.erase(nvShown.begin());
+    const plotter::NavtexMessage* m = nvFind(nvModalKey);
+    if (m) nvMarkShown(*m);
     nvModalKey.clear();
     closeModal();
 }
@@ -1019,7 +1052,7 @@ static void loadNavtex() {
     plotter::NavtexLog& log = links::navtex();
     log.load(all, tsync::now());
     for (const plotter::NavtexMessage& m : log.items())     // lo que ya estaba guardado no vuelve a abrir la ventana
-        if (m.urgent() && nvShown.size() < 40) nvShown.push_back(m.id() + "@" + std::to_string((int)m.khz));
+        if (m.urgent()) nvMarkShown(m);
     nvSavedSeq = nvDirtySeq = nvSeq = log.seq();
 }
 static void saveNavtexIfDue() {
@@ -1027,13 +1060,16 @@ static void saveNavtexIfDue() {
     if (log.seq() == nvSavedSeq) return;
     if (log.seq() != nvDirtySeq) { nvDirtySeq = log.seq(); nvDirtyMs = millis(); return; }
     if (millis() - nvDirtyMs < 5000u) return;
-    nvSavedSeq = log.seq();
+    const uint32_t saveSeq = log.seq();
     lv_fs_file_t f;
-    if (lv_fs_open(&f, kNavtexFile, LV_FS_MODE_WR) != LV_FS_RES_OK) return;      // sin tarjeta: se queda en memoria
+    if (lv_fs_open(&f, kNavtexFile, LV_FS_MODE_WR) != LV_FS_RES_OK) { nvDirtyMs = millis(); return; }      // sin tarjeta: se queda en memoria
     const std::string s = log.save();
     uint32_t bw = 0;
-    lv_fs_write(&f, s.data(), (uint32_t)s.size(), &bw);
-    lv_fs_close(&f);
+    const lv_fs_res_t writeResult = lv_fs_write(&f, s.data(), (uint32_t)s.size(), &bw);
+    const lv_fs_res_t closeResult = lv_fs_close(&f);
+    if (writeResult == LV_FS_RES_OK && bw == (uint32_t)s.size() && closeResult == LV_FS_RES_OK && log.seq() == saveSeq)
+        nvSavedSeq = saveSeq;
+    else nvDirtyMs = millis();
 }
 
 static void refreshNavtexList();
@@ -1051,11 +1087,10 @@ static void checkNavtex() {
     for (const plotter::NavtexMessage& m : log.items()) {
         if (!m.urgent()) continue;
         const std::string k = nvKey(m);
-        bool seen = false;
-        for (const std::string& x : nvShown) if (x == k) seen = true;
-        if (seen) continue;
+        if (nvWasShown(m)) continue;
         nvModalKey = k;
         nvModalMs = millis();
+        nvModalAlarmRevision = links::navtexAlarm().revision;
         openModal(M_NAVTEX, 0);
         return;
     }
@@ -1078,13 +1113,25 @@ static lv_obj_t* nfSu[26] = {};
 static int nfK = 1;                                      // 0 = 490, 1 = 518, 2 = 4209,5 kHz
 static plotter::NavtexMask nfEdit[3];
 static bool nfTouched[3] = {false, false, false};
+static bool nfPending[3] = {false, false, false};
+static plotter::NavtexMask nfPendingMask[3];
+static uint32_t nfPendingRevision[3] = {}, nfEditRevision[3] = {}, nfSentEditRevision[3] = {};
 static uint32_t nfAskMs = 0;
+
+static bool sameNavtexMask(const plotter::NavtexMask& a, const plotter::NavtexMask& b) {
+    return a.function == b.function && a.khz == b.khz && a.stations == b.stations && a.subjects == b.subjects;
+}
 
 static void nfPaint() {
     if (!nfScr) return;
     const links::NavtexFilters f = links::navtexFilters();
     for (int k = 0; k < 3; k++) {
-        if (!nfTouched[k] && f.have[k]) nfEdit[k] = f.m[k];
+        if (nfPending[k] && f.revision[k] != nfPendingRevision[k]) {
+            nfPending[k] = false;
+            if (nfEditRevision[k] == nfSentEditRevision[k] && f.have[k] && sameNavtexMask(f.m[k], nfPendingMask[k]))
+                nfTouched[k] = false;
+        }
+        if (!nfPending[k] && !nfTouched[k] && f.have[k]) nfEdit[k] = f.m[k];
         lv_obj_set_style_bg_color(nfFreqBtn[k], lv_color_hex(k == nfK ? C_ACC : C_BAR), 0);
     }
     const plotter::NavtexMask& m = nfEdit[nfK];
@@ -1097,7 +1144,7 @@ static void nfPaint() {
     if (!f.link) snprintf(n, sizeof n, "Sin enlace con el receptor: hace falta el programa Navtex (u otro receptor que entienda NRM) como servidor \xC2\xABTCP: NMEA\xC2\xBB en Ajustes > Red.");
     else if (!f.have[nfK]) snprintf(n, sizeof n, "%s", millis() - nfAskMs < 15000u ? "Preguntando al receptor..." : "El receptor no ha contestado sus filtros de esta frecuencia. Toca \xC2\xABLeer del receptor\xC2\xBB.");
     else snprintf(n, sizeof n, "%s Verde: se guarda. Los asuntos A, B, D y L (avisos a la navegaci\xC3\xB3n, meteorol\xC3\xB3gicos y salvamento) no se pueden quitar.",
-                  nfTouched[nfK] ? "Cambios sin enviar." : "Filtros del receptor.");
+                  nfPending[nfK] ? "Enviado; esperando confirmacion." : nfTouched[nfK] ? "Cambios sin enviar." : "Filtros del receptor.");
     lv_label_set_text(nfNote, n);
 }
 
@@ -1107,6 +1154,7 @@ static void onNfLetter(lv_event_t* e) {                  // 0-25 estacion, 100-1
     if (v >= 100) { const int i = v - 100; if ((plotter::kNavtexFixedSubjects >> i) & 1u) return; m.subjects ^= 1u << i; }
     else m.stations ^= 1u << v;
     nfTouched[nfK] = true;
+    nfEditRevision[nfK]++;
     nfPaint();
 }
 
@@ -1114,13 +1162,21 @@ static void onNfButton(lv_event_t* e) {                  // 0-2 frecuencia, 10 l
     const int v = (int)(intptr_t)lv_event_get_user_data(e);
     if (v < 0) { lv_obj_set_hidden(nfScr, true); return; }
     if (v <= 2) nfK = v;
-    else if (v == 10) { for (int k = 0; k < 3; k++) nfTouched[k] = false; if (links::navtexAskFilters()) nfAskMs = millis(); }
+    else if (v == 10) { for (int k = 0; k < 3; k++) if (!nfPending[k]) nfTouched[k] = false; if (links::navtexAskFilters()) nfAskMs = millis(); }
     else if (v == 11) {
         plotter::NavtexMask m = nfEdit[nfK];
         m.khz = nfK == 0 ? 490 : nfK == 1 ? 518 : 4209.5;
-        if (links::navtexSetFilter(m)) { nfTouched[nfK] = false; nfAskMs = millis(); }
+        const uint32_t revision = links::navtexFilters().revision[nfK];
+        if (links::navtexSetFilter(m)) {
+            nfPending[nfK] = true;
+            nfPendingMask[nfK] = m;
+            nfPendingRevision[nfK] = revision;
+            nfSentEditRevision[nfK] = nfEditRevision[nfK];
+            nfTouched[nfK] = true;
+            nfAskMs = millis();
+        }
     }
-    else if (v == 12) { nfEdit[nfK].stations = plotter::kNavtexAllLetters; nfEdit[nfK].subjects = plotter::kNavtexAllLetters; nfTouched[nfK] = true; }
+    else if (v == 12) { nfEdit[nfK].stations = plotter::kNavtexAllLetters; nfEdit[nfK].subjects = plotter::kNavtexAllLetters; nfTouched[nfK] = true; nfEditRevision[nfK]++; }
     nfPaint();
 }
 
@@ -1169,7 +1225,7 @@ static bool navtexFiltersOpen() { return nfScr && !lv_obj_has_flag(nfScr, LV_OBJ
 
 static void onNavtexFilters(lv_event_t*) {
     if (!nfScr) makeNavtexFilters();
-    for (int k = 0; k < 3; k++) nfTouched[k] = false;
+    for (int k = 0; k < 3; k++) if (!nfPending[k]) nfTouched[k] = false;
     if (links::navtexAskFilters()) nfAskMs = millis();
     nfPaint();
     lv_obj_set_hidden(nfScr, false);
@@ -3424,7 +3480,11 @@ void testNavtex(bool list) {
     links::navtex().load("");                            // el dibujo no depende de lo que hubiera en la tarjeta de pruebas
     nvShown.clear();
     for (const char* l : lines) links::injectLine(l);
-    if (list) { closeModal(); nvShown.push_back("XD12@518"); openNavtexList(); }
+    if (list) {
+        closeModal();
+        for (const plotter::NavtexMessage& m : links::navtex().items()) if (m.urgent()) nvMarkShown(m);
+        openNavtexList();
+    }
 }
 
 // Para las pruebas en el PC: la pantalla de filtros con lo que contesta un receptor (Navtex) a la consulta, y un cambio sin enviar

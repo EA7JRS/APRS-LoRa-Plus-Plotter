@@ -144,11 +144,12 @@ static plotter::NrxAssembler nrx;
 static plotter::NavtexLog navtexLog;
 
 static plotter::DscLog dscLog;
-static bool alrSeen = false, alrActive = false, alfSeen = false;
-static uint32_t alrMs = 0, alfMs = 0;
+static bool alrSeen = false, alrFallbackActive = false, alfSeen = false, alfActive = false;
+static uint32_t alrMs = 0, alfMs = 0, navtexAlarmRevision = 0;
 static int alfInstance = 1;
 static plotter::NavtexMask nrmMask[3];
 static bool nrmHave[3] = {false, false, false};
+static uint32_t nrmRevision[3] = {};
 static bool navtexLink() { return settings::get().tcpKind == net::TCP_NMEA && net::status().tcp; }   // el receptor es el servidor TCP de NMEA
 
 plotter::NavtexLog& navtex() { return navtexLog; }
@@ -165,18 +166,26 @@ static void extraLine(const char* line) {
     }
     if (strstr(line, "ALR,")) {
         bool act = false, ack = false;
-        if (plotter::parseNavtexAlr(line, act, ack)) { alrSeen = true; alrActive = act && !ack; alrMs = millis(); }
+        if (plotter::parseNavtexAlr(line, act, ack)) {
+            alrSeen = true; alrFallbackActive = act && !ack; alrMs = millis(); navtexAlarmRevision++;
+        }
         return;
     }
     if (strstr(line, "ALF,")) {                           // gestion de alertas del puente: manda sobre ALR
         char state = 0;
         int inst = 1;
-        if (plotter::parseNavtexAlf(line, state, inst)) { alrSeen = true; alfSeen = true; alfInstance = inst; alrActive = plotter::navtexAlfUnack(state); alrMs = alfMs = millis(); }
+        if (plotter::parseNavtexAlf(line, state, inst)) {
+            alrSeen = true; alfSeen = true; alfInstance = inst; alfActive = plotter::navtexAlfUnack(state);
+            alrMs = alfMs = millis(); navtexAlarmRevision++;
+        }
         return;
     }
     if (strstr(line, "NRM,")) {
         plotter::NavtexMask m;
-        if (plotter::parseNavtexNrm(line, m) && m.function == 1) { const int k = plotter::navtexFreqIndex(m.khz) - 1; nrmMask[k] = m; nrmHave[k] = true; }
+        if (plotter::parseNavtexNrm(line, m) && m.function == 1) {
+            const int k = plotter::navtexFreqIndex(m.khz) - 1;
+            nrmMask[k] = m; nrmHave[k] = true; nrmRevision[k]++;
+        }
         return;
     }
     if (!strstr(line, "NRX,")) return;
@@ -189,13 +198,16 @@ static void extraLine(const char* line) {
 NavtexAlarm navtexAlarm() {
     NavtexAlarm a;
     a.seen = alrSeen;
-    a.ageMs = alrSeen ? (uint32_t)(millis() - alrMs) : 0;
-    a.active = alrSeen && alrActive && a.ageMs < 90000u;      // el receptor la repite cada 30 s: sin noticias en 90 s, no se sabe
+    a.revision = navtexAlarmRevision;
+    const uint32_t now = millis();
+    const bool recentAlf = alfSeen && now - alfMs < 120000u;
+    a.ageMs = !a.seen ? 0 : (uint32_t)(now - (recentAlf ? alfMs : alrMs));
+    a.active = recentAlf ? alfActive : alrSeen && alrFallbackActive && a.ageMs < 90000u;
     return a;
 }
 
 bool navtexAck() {
-    alrActive = false;
+    alrFallbackActive = false;
     if (!navtexLink()) return false;
     // un receptor que habla la gestion de alertas del puente (ALF en los ultimos 2 min) se reconoce con ACN; si no, con ACK
     const std::string s = alfSeen && millis() - alfMs < 120000u ? plotter::navtexAcnSentence(alfInstance) : plotter::navtexAckSentence();
@@ -205,7 +217,7 @@ bool navtexAck() {
 
 NavtexFilters navtexFilters() {
     NavtexFilters f;
-    for (int k = 0; k < 3; k++) { f.m[k] = nrmMask[k]; f.have[k] = nrmHave[k]; }
+    for (int k = 0; k < 3; k++) { f.m[k] = nrmMask[k]; f.have[k] = nrmHave[k]; f.revision[k] = nrmRevision[k]; }
     f.link = navtexLink();
     return f;
 }
@@ -521,6 +533,7 @@ AisTargets& targets() { return tgs; }
 void loop() {
     if (!store) return;
     uint32_t now = millis();
+    navtexLog.resolveHeard(tsync::now());
 
     int budget = 512;                                              // sin acaparar el bucle si llega una rafaga
     while (budget-- > 0 && Serial1.available()) {

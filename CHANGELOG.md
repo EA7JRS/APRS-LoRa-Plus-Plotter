@@ -1,5 +1,9 @@
 # Changelog
 
+## Sin publicar
+
+- **NAVTEX, reglas del receptor** (OMI MSC.508(105), Manual NAVTEX de 2023, UIT-R M.540-2, IEC 61097-6), como el programa Navtex y la app: la lista da la calidad de cada mensaje (tasa de errores, también de la forma IEC de NRX; bien recibido por debajo del 4 %; turno de la estación); la repetición de uno bien recibido no vuelve a salir en 72 h, una copia mejor sustituye a una peor y el 00 se muestra siempre; **Conservar** (hasta 15); los mensajes **no se pueden borrar a mano** (MSC.508(105), 6.1.1). La lista se guarda en la tarjeta (`/navtex.txt`) y se lee al arrancar. Alarma de salvamento: lee `ALR` 003 y `ALF` (gestión de alertas del puente) y, al cerrar la ventana, contesta `ACK` o `ACN` al receptor conectado como servidor TCP de NMEA; reconocida en el receptor, la ventana se cierra. **Filtros del receptor** (botón *Filtros*): estaciones y asuntos que guarda en cada frecuencia, leídos con `CRQ,NRM` y cambiados con `NRM`. Núcleo: `navtexVerdict`, `navtexBetterCopy`, `navtexInOwnSlot`, `parseNavtexAlr`, `parseNavtexAlf`, `navtexAckSentence`, `navtexAcnSentence`, `parseNavtexNrm`, `navtexNrmSentence`, `NavtexLog` (63 comprobaciones; 2059 en total).
+
 ## 5.5.1 — 2026-11-28
 
 - **Almanaque (`ephem`) afinado con datos oficiales:** el perihelio y el afelio de la Tierra se calculan ahora en posición **geocéntrica** (antes, con la distancia al baricentro Tierra-Luna, salían hasta un par de horas desviados) y con una **búsqueda de extremos robusta** (cruce de la derivada por bisección, en vez de la sección áurea, que fallaba en los extremos planos). Contrastado con Skyfield/JPL y el OAN: perihelios y afelios de 2026-2035 dentro de ~2,5 h, sin falsos extremos mensuales. Herramienta `tools/almanac_validate/` para repetir la comprobación.
